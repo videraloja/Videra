@@ -6,7 +6,7 @@ import XLSX from 'xlsx-js-style';
 import { supabase } from "@/lib/supabaseClient";
 import ThemeToggle from "../../components/ThemeToggle";
 import AuthGuard from "@/app/components/AuthGuard";
-import { getProductsWithAvailableStock } from "@/lib/productService";
+import { getAdminProductsWithAvailableStock } from "@/lib/productService";
 
 interface Product {
   id: number;
@@ -103,7 +103,7 @@ function InventoryContent() {
       setLoading(true);
       
       // 🏗️ Técnica Pro: Busca produtos e cruza com reservas ativas via RPC
-      const productsWithStock = await getProductsWithAvailableStock();
+      const productsWithStock = await getAdminProductsWithAvailableStock();
       
       // Toda consulta abaixo checa `error`. Antes, só `data` era lido e uma
       // coluna errada virava silenciosamente "0 entradas" na tela — e decisão

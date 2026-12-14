@@ -15,6 +15,7 @@ import { useCategoryFilters } from '../../hooks/useCategoryFilters';
 import HeroSectionWrapper from '../components/HeroSectionWrapper';
 import { useAvailableStock } from '@/hooks/useAvailableStock';
 import Image from 'next/image';
+import { PUBLIC_PRODUCT_COLUMNS } from '@/lib/productColumns';
 
 export default function PokemonTCGPage() {
   const [products, setProducts] = useState<Product[]>([]);
@@ -132,7 +133,7 @@ export default function PokemonTCGPage() {
       try {
         const { data, error } = await supabase
           .from('products')
-          .select('*')
+          .select(PUBLIC_PRODUCT_COLUMNS)
           .eq('category', 'pokemon')
           .eq('is_preorder', false) // 👈 OCULTA PRODUTOS DE PRÉ-VENDA
           .order('updated_at', { ascending: false, nullsFirst: false })

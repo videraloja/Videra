@@ -13,6 +13,7 @@ import { useCartContext } from '../contexts/CartContext';
 import HeroSectionWrapper from '../components/HeroSectionWrapper';
 import { useAvailableStock } from '@/hooks/useAvailableStock';
 import Image from 'next/image';
+import { PUBLIC_PRODUCT_COLUMNS } from '@/lib/productColumns';
 
 export default function HotWheelsPage() {
   const [products, setProducts] = useState<Product[]>([]);
@@ -111,7 +112,7 @@ export default function HotWheelsPage() {
       try {
         const { data, error } = await supabase
           .from('products')
-          .select('*')
+          .select(PUBLIC_PRODUCT_COLUMNS)
           .eq('category', 'hot-wheels')
           .eq('is_preorder', false)
           .order('updated_at', { ascending: false, nullsFirst: false })
