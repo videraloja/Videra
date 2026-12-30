@@ -1,0 +1,413 @@
+"use client";
+
+// Entrada de mercadoria e Conferência de contagem. Toda quantidade entra por
+// receive_stock (uma chamada, tudo ou nada, com log): vitrine como `increase`,
+// depósito como `reserve_in` — as duas contam como ENTRADA no relatório.
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import AuthGuard from "@/app/components/AuthGuard";
+import ThemeToggle from "@/app/components/ThemeToggle";
+import { getAdminProductsWithAvailableStock } from "@/lib/productService";
+import { depositoOf, loadDepositos, receiveStock, ReceiveItem } from "@/lib/depositoService";
+import { revalidateProductPages } from "@/lib/revalidateProduct";
+
+interface Product {
+  id: number;
+  name: string;
+  slug?: string | null;
+  category?: string | null;
+  supplier_code?: string | null;
+  gtin?: string | null;
+  image_url?: string | null;
+  stock: number;
+  deposito_qty: number;
+}
+
+interface EntryRow {
+  product: Product;
+  shelf: string;
+  deposito: string;
+}
+
+const cardStyle = {
+  background: "var(--bg-card)",
+  borderRadius: 8,
+  border: "1px solid var(--border-color)",
+  padding: 20,
+};
+
+const fieldStyle = {
+  padding: "10px",
+  border: "1px solid var(--border-color)",
+  borderRadius: 6,
+  fontSize: 16,
+  background: "var(--bg-primary)",
+  color: "var(--text-primary)",
+};
+
+const numberFieldStyle = { ...fieldStyle, width: 90, textAlign: "right" as const };
+
+const buttonStyle = (bg: string, disabled = false) => ({
+  background: bg,
+  color: "white",
+  padding: "10px 18px",
+  border: "none",
+  borderRadius: 6,
+  cursor: disabled ? "not-allowed" : "pointer",
+  opacity: disabled ? 0.5 : 1,
+  fontWeight: 600,
+  whiteSpace: "nowrap" as const,
+});
+
+const cellStyle = { padding: "10px 8px", borderBottom: "1px solid var(--border-color)", textAlign: "left" as const };
+const numCellStyle = { ...cellStyle, textAlign: "right" as const };
+
+async function loadProducts(): Promise<Product[]> {
+  const [products, depositos] = await Promise.all([getAdminProductsWithAvailableStock(), loadDepositos()]);
+  return products
+    .map(p => ({
+      id: p.id,
+      name: p.name,
+      slug: p.slug,
+      category: p.category,
+      supplier_code: p.supplier_code,
+      gtin: p.gtin,
+      image_url: p.image_url,
+      stock: p.stock || 0,
+      deposito_qty: depositoOf(depositos, p.id).qty,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const toQty = (value: string) => {
+  const n = parseInt(value);
+  return isNaN(n) || n < 0 ? 0 : n;
+};
+
+function EntradaContent() {
+  const router = useRouter();
+  const [tab, setTab] = useState<"entrada" | "conferencia">("entrada");
+  const [products, setProducts] = useState<Product[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  // Entrada
+  const [search, setSearch] = useState("");
+  const [rows, setRows] = useState<EntryRow[]>([]);
+
+  // Conferência
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [counts, setCounts] = useState<Record<number, string>>({});
+
+  const reload = async () => {
+    setLoading(true);
+    try {
+      setProducts(await loadProducts());
+    } catch (error: any) {
+      alert(`Erro ao carregar produtos:\n\n${error?.message || error}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { reload(); }, []);
+
+  // ─── Entrada ───────────────────────────────────────────────
+  const term = search.trim().toLowerCase();
+  const searchResults = term.length < 2 ? [] : products
+    .filter(p => !rows.some(r => r.product.id === p.id))
+    .filter(p =>
+      p.name.toLowerCase().includes(term) ||
+      (p.supplier_code || "").toLowerCase().includes(term) ||
+      (p.gtin || "").toLowerCase().includes(term))
+    .slice(0, 10);
+
+  const addRow = (product: Product) => {
+    setRows(prev => [...prev, { product, shelf: "", deposito: "" }]);
+    setSearch("");
+  };
+
+  const updateRow = (id: number, field: "shelf" | "deposito", value: string) => {
+    setRows(prev => prev.map(r => r.product.id === id ? { ...r, [field]: value } : r));
+  };
+
+  const entryItems: ReceiveItem[] = rows
+    .map(r => ({ product_id: r.product.id, to_shelf: toQty(r.shelf), to_reserve: toQty(r.deposito) }))
+    .filter(i => i.to_shelf > 0 || i.to_reserve > 0);
+
+  const saveEntry = async () => {
+    if (entryItems.length === 0) {
+      alert("Informe ao menos uma quantidade.");
+      return;
+    }
+    const totalShelf = entryItems.reduce((s, i) => s + i.to_shelf, 0);
+    const totalDeposito = entryItems.reduce((s, i) => s + i.to_reserve, 0);
+    if (!window.confirm(`Lançar entrada de ${entryItems.length} produto(s)?\nVitrine: +${totalShelf} · Depósito: +${totalDeposito}`)) return;
+
+    setSaving(true);
+    try {
+      await receiveStock(entryItems);
+      // A vitrine mudou: atualiza as páginas desses produtos no site.
+      await Promise.all(rows
+        .filter(r => toQty(r.shelf) > 0)
+        .map(r => revalidateProductPages(r.product.slug, r.product.category)));
+      alert(`✅ Entrada lançada.\nVitrine: +${totalShelf} · Depósito: +${totalDeposito}`);
+      setRows([]);
+      await reload();
+    } catch (error: any) {
+      alert(`Nada foi lançado.\n\n${error?.message || error}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // ─── Conferência ───────────────────────────────────────────
+  const categories = Array.from(new Set(products.map(p => p.category).filter(Boolean))) as string[];
+  const listed = products.filter(p => categoryFilter === "all" || p.category === categoryFilter);
+  const diffOf = (p: Product) => {
+    const raw = counts[p.id];
+    if (raw === undefined || raw.trim() === "") return null;
+    return toQty(raw) - (p.stock + p.deposito_qty);
+  };
+  const positives = listed.filter(p => (diffOf(p) || 0) > 0);
+  const negatives = listed.filter(p => (diffOf(p) || 0) < 0);
+
+  const applyDifferences = async () => {
+    if (positives.length === 0) return;
+    const total = positives.reduce((s, p) => s + (diffOf(p) || 0), 0);
+    if (!window.confirm(`Lançar ${total} unidade(s) no depósito, em ${positives.length} produto(s)?\nDiferenças negativas não são aplicadas.`)) return;
+
+    setSaving(true);
+    try {
+      // Relê os números agora: se uma venda foi paga depois que a lista abriu,
+      // a diferença na tela está velha e não pode ser lançada.
+      const fresh = await loadProducts();
+      const changed = positives.filter(p => {
+        const now = fresh.find(f => f.id === p.id);
+        return !now || now.stock !== p.stock || now.deposito_qty !== p.deposito_qty;
+      });
+      if (changed.length > 0) {
+        setProducts(fresh);
+        alert(`O estoque mudou desde que a lista abriu (${changed.map(p => p.name).join(", ")}).\nOs números foram atualizados; confira as diferenças e aplique de novo.`);
+        return;
+      }
+
+      await receiveStock(positives.map(p => ({ product_id: p.id, to_shelf: 0, to_reserve: diffOf(p) || 0 })));
+      alert(`✅ ${total} unidade(s) lançadas no depósito.`);
+      setCounts(prev => {
+        const next = { ...prev };
+        positives.forEach(p => delete next[p.id]);
+        return next;
+      });
+      await reload();
+    } catch (error: any) {
+      alert(`Nada foi lançado.\n\n${error?.message || error}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={{ padding: 24, maxWidth: 1100, margin: "0 auto", background: "var(--bg-primary)", color: "var(--text-primary)", minHeight: "100vh" }}>
+      <button
+        onClick={() => router.push("/admin")}
+        style={{ background: "#6b7280", color: "white", padding: "8px 16px", border: "none", borderRadius: 6, cursor: "pointer", marginBottom: 16 }}
+      >
+        ← Início
+      </button>
+
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, gap: 16, flexWrap: "wrap" }}>
+        <div>
+          <h1 style={{ fontSize: 24, fontWeight: 700, margin: 0 }}>📥 Entrada de Mercadoria</h1>
+          <p style={{ color: "var(--text-secondary)", margin: "4px 0 0" }}>
+            Vitrine = o que o site vende. Depósito = guardado na loja, não aparece no site.
+          </p>
+        </div>
+        <ThemeToggle />
+      </div>
+
+      <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+        {(["entrada", "conferencia"] as const).map(t => (
+          <button
+            key={t}
+            onClick={() => setTab(t)}
+            style={{
+              padding: "10px 18px",
+              borderRadius: 6,
+              border: "1px solid var(--border-color)",
+              background: tab === t ? "var(--accent-color)" : "var(--bg-card)",
+              color: tab === t ? "white" : "var(--text-primary)",
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            {t === "entrada" ? "Entrada" : "Conferência"}
+          </button>
+        ))}
+      </div>
+
+      {loading ? (
+        <div className="global-loading-container">
+          <div className="global-spinner"></div>
+          <p className="global-loading-text">Carregando produtos...</p>
+        </div>
+      ) : tab === "entrada" ? (
+        <div style={{ display: "grid", gap: 16 }}>
+          <div style={cardStyle}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <input
+                type="text"
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+                placeholder="🔍 Buscar por nome, código do distribuidor ou código de barras"
+                style={{ ...fieldStyle, flex: 1, minWidth: 260 }}
+              />
+              <button onClick={() => window.open("/admin/products/new", "_blank")} style={buttonStyle("#7c3aed")}>
+                ➕ Cadastrar produto novo
+              </button>
+            </div>
+            {term.length >= 2 && (
+              <div style={{ marginTop: 8, display: "grid", gap: 4 }}>
+                {searchResults.length === 0 ? (
+                  <div style={{ color: "var(--text-secondary)", fontSize: 14, padding: 8 }}>
+                    Nenhum produto encontrado. Se ele ainda não existe, cadastre e depois clique em Recarregar.
+                  </div>
+                ) : searchResults.map(p => (
+                  <button
+                    key={p.id}
+                    onClick={() => addRow(p)}
+                    style={{ textAlign: "left", padding: "8px 12px", borderRadius: 6, border: "1px solid var(--border-color)", background: "var(--bg-secondary)", color: "var(--text-primary)", cursor: "pointer" }}
+                  >
+                    <strong>{p.name}</strong>
+                    <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+                      {p.supplier_code ? ` · cód. ${p.supplier_code}` : ""}{p.gtin ? ` · EAN ${p.gtin}` : ""} · Vitrine {p.stock} · Depósito {p.deposito_qty}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+            <button onClick={reload} style={{ marginTop: 8, background: "none", border: "none", color: "var(--accent-color)", cursor: "pointer", padding: 0, fontSize: 13 }}>
+              ↻ Recarregar produtos
+            </button>
+          </div>
+
+          <div style={cardStyle}>
+            {rows.length === 0 ? (
+              <div style={{ color: "var(--text-secondary)", textAlign: "center", padding: 20 }}>
+                Busque um produto acima para adicionar à entrada.
+              </div>
+            ) : (
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <thead>
+                    <tr>
+                      <th style={cellStyle}>Produto</th>
+                      <th style={numCellStyle}>Qtd. vitrine</th>
+                      <th style={numCellStyle}>Qtd. depósito</th>
+                      <th style={cellStyle}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map(r => (
+                      <tr key={r.product.id}>
+                        <td style={cellStyle}>
+                          {r.product.name}
+                          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            Hoje: vitrine {r.product.stock} · depósito {r.product.deposito_qty}
+                          </div>
+                        </td>
+                        <td style={numCellStyle}>
+                          <input type="number" min="0" value={r.shelf} onChange={e => updateRow(r.product.id, "shelf", e.target.value)} style={numberFieldStyle} onWheel={e => e.currentTarget.blur()} />
+                        </td>
+                        <td style={numCellStyle}>
+                          <input type="number" min="0" value={r.deposito} onChange={e => updateRow(r.product.id, "deposito", e.target.value)} style={numberFieldStyle} onWheel={e => e.currentTarget.blur()} />
+                        </td>
+                        <td style={{ ...cellStyle, textAlign: "center" }}>
+                          <button onClick={() => setRows(prev => prev.filter(x => x.product.id !== r.product.id))} style={{ background: "none", border: "none", color: "#dc2626", cursor: "pointer", fontSize: 18 }} title="Remover">✕</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 16 }}>
+              <button onClick={saveEntry} disabled={saving || entryItems.length === 0} style={buttonStyle("#059669", saving || entryItems.length === 0)}>
+                {saving ? "Salvando..." : "Salvar entrada"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div style={{ display: "grid", gap: 16 }}>
+          <div style={{ background: "#fff7ed", color: "#9a3412", border: "1px solid #fdba74", borderRadius: 8, padding: "12px 16px", fontWeight: 600 }}>
+            ⚠️ Separe os pedidos pagos que ainda não foram entregues. Eles não entram na contagem.
+          </div>
+
+          <div style={{ ...cardStyle, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", justifyContent: "space-between" }}>
+            <select value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)} style={fieldStyle}>
+              <option value="all">Todas as Categorias</option>
+              {categories.map(c => <option key={c} value={c}>{c.toUpperCase()}</option>)}
+            </select>
+            <div style={{ fontSize: 14, color: "var(--text-secondary)" }}>
+              {positives.length} a lançar no depósito
+              {negatives.length > 0 && <span style={{ color: "#dc2626" }}> · {negatives.length} com falta (não aplicadas)</span>}
+            </div>
+            <button onClick={applyDifferences} disabled={saving || positives.length === 0} style={buttonStyle("#059669", saving || positives.length === 0)}>
+              {saving ? "Aplicando..." : "Aplicar diferenças"}
+            </button>
+          </div>
+
+          <div style={{ ...cardStyle, overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead>
+                <tr>
+                  <th style={cellStyle}>Produto</th>
+                  <th style={numCellStyle}>Vitrine</th>
+                  <th style={numCellStyle}>Depósito</th>
+                  <th style={numCellStyle}>No sistema</th>
+                  <th style={numCellStyle}>Contei</th>
+                  <th style={numCellStyle}>Diferença</th>
+                </tr>
+              </thead>
+              <tbody>
+                {listed.map(p => {
+                  const diff = diffOf(p);
+                  return (
+                    <tr key={p.id}>
+                      <td style={cellStyle}>{p.name}</td>
+                      <td style={numCellStyle}>{p.stock}</td>
+                      <td style={numCellStyle}>{p.deposito_qty}</td>
+                      <td style={{ ...numCellStyle, fontWeight: 700 }}>{p.stock + p.deposito_qty}</td>
+                      <td style={numCellStyle}>
+                        <input
+                          type="number"
+                          min="0"
+                          value={counts[p.id] ?? ""}
+                          onChange={e => setCounts(prev => ({ ...prev, [p.id]: e.target.value }))}
+                          style={numberFieldStyle}
+                          onWheel={e => e.currentTarget.blur()}
+                        />
+                      </td>
+                      <td style={{ ...numCellStyle, fontWeight: 700, color: diff === null || diff === 0 ? "var(--text-secondary)" : diff > 0 ? "#059669" : "#dc2626" }}>
+                        {diff === null ? "—" : diff > 0 ? `+${diff}` : diff}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function EntradaPage() {
+  return (
+    <AuthGuard>
+      <EntradaContent />
+    </AuthGuard>
+  );
+}
