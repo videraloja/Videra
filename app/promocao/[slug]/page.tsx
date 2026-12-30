@@ -11,6 +11,7 @@ import ProductCard from '@/app/components/ProductCard';
 import { useCartContext } from '@/app/contexts/CartContext';
 import { useThemeColors } from '@/hooks/useThemeColors';
 import { usePageTheme } from '@/app/contexts/PageThemeContext';
+import { PUBLIC_PRODUCT_COLUMNS } from '@/lib/productColumns';
 
 export default function PromotionalDisplayPage() {
   const [page, setPage] = useState<PromotionalPage | null>(null);
@@ -61,7 +62,7 @@ export default function PromotionalDisplayPage() {
         setPageTheme(PROMO_PAGE_ID, pageData.theme_id); // Define o tema da página
 
         // 2. Construir a query de produtos com base nos filtros
-        let query = supabase.from('products').select('*');
+        let query = supabase.from('products').select(PUBLIC_PRODUCT_COLUMNS);
 
         const filters = pageData.filters || {};
         const productIds = pageData.product_ids || [];

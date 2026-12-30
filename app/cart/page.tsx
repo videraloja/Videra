@@ -6,6 +6,7 @@ import Image from 'next/image';
 import { supabase } from '../../lib/supabaseClient';
 import { useToast } from '../components/Toast';
 import { trackBeginCheckout, trackWhatsAppOrder } from '@/lib/analytics';
+import { PUBLIC_PRODUCT_COLUMNS } from '@/lib/productColumns';
 
 interface Product {
   id: number;
@@ -145,7 +146,7 @@ export default function CartPage() {
     const load = async () => {
       const { data: freshProducts, error } = await supabase
         .from('products')
-        .select('*')
+        .select(PUBLIC_PRODUCT_COLUMNS)
         .abortSignal(controller.signal);
 
       if (error) {

@@ -1,5 +1,6 @@
 // lib/productService.ts - CORRIGIDO (usa RPC get_available_stock)
 import { supabase } from './supabaseClient';
+import { PUBLIC_PRODUCT_COLUMNS } from './productColumns';
 
 export interface ProductWithAvailableStock {
   id: number;
@@ -25,16 +26,35 @@ export interface ProductWithAvailableStock {
 // com signal pode ser cancelada e não deve derrubar as demais).
 let pendingProductsWithStock: Promise<ProductWithAvailableStock[]> | null = null;
 
+// Site público: só as colunas públicas (sem custo nem código do distribuidor).
 export const getProductsWithAvailableStock = async (signal?: AbortSignal): Promise<ProductWithAvailableStock[]> => {
   if (!signal && pendingProductsWithStock) {
     return pendingProductsWithStock;
   }
 
-  const fetchPromise = (async (): Promise<ProductWithAvailableStock[]> => {
+  const fetchPromise = fetchProductsWithAvailableStock(PUBLIC_PRODUCT_COLUMNS, signal);
+
+  if (!signal) {
+    pendingProductsWithStock = fetchPromise;
+    fetchPromise.finally(() => {
+      pendingProductsWithStock = null;
+    });
+  }
+
+  return fetchPromise;
+};
+
+// Admin (logado): todas as colunas, incluindo cost_price e supplier_code, que o
+// inventário e a planilha do distribuidor usam. Não compartilha a promise da
+// versão pública, senão o admin poderia receber o resultado sem custo.
+export const getAdminProductsWithAvailableStock = (signal?: AbortSignal): Promise<ProductWithAvailableStock[]> =>
+  fetchProductsWithAvailableStock('*', signal);
+
+async function fetchProductsWithAvailableStock(columns: string, signal?: AbortSignal): Promise<ProductWithAvailableStock[]> {
     // 1. Buscar todos os produtos
     let productsQuery = supabase
       .from('products')
-      .select('*')
+      .select<string, ProductWithAvailableStock>(columns)
       .order('updated_at', { ascending: false, nullsFirst: false })
       .order('created_at', { ascending: false });
 
@@ -80,17 +100,7 @@ export const getProductsWithAvailableStock = async (signal?: AbortSignal): Promi
       ...product,
       available_stock: stockMap.get(product.id) ?? product.stock
     }));
-  })();
-
-  if (!signal) {
-    pendingProductsWithStock = fetchPromise;
-    fetchPromise.finally(() => {
-      pendingProductsWithStock = null;
-    });
-  }
-
-  return fetchPromise;
-};
+}
 
 // Buscar um produto específico com estoque disponível
 export const getProductWithAvailableStockById = async (productId: number): Promise<ProductWithAvailableStock | null> => {

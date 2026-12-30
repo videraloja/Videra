@@ -1,5 +1,6 @@
 import { supabase } from './supabaseClient';
 import { Product } from '@/app/types';
+import { PUBLIC_PRODUCT_COLUMNS } from './productColumns';
 
 export interface PromotionalPage {
   id: string;
@@ -151,7 +152,7 @@ class PromotionalPagesService {
   // 🔧 APLICAR FILTROS
   private async applyFilters(filters: Record<string, any>): Promise<Product[]> {
     try {
-      let query = supabase.from('products').select('*');
+      let query = supabase.from('products').select(PUBLIC_PRODUCT_COLUMNS);
 
       // Aplicar filtros dinamicamente
       if (filters.category) {
@@ -200,7 +201,7 @@ class PromotionalPagesService {
     try {
       const { data, error } = await supabase
         .from('products')
-        .select('*')
+        .select(PUBLIC_PRODUCT_COLUMNS)
         .in('id', productIds);
 
       if (error) {
