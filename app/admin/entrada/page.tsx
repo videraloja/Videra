@@ -10,7 +10,7 @@ import { useRouter } from "next/navigation";
 import AuthGuard from "@/app/components/AuthGuard";
 import ThemeToggle from "@/app/components/ThemeToggle";
 import { getAdminProductsWithAvailableStock } from "@/lib/productService";
-import { depositoOf, loadDepositos, previewWithdraw, receiveStock, ReceiveItem, withdrawStock, WithdrawItem } from "@/lib/depositoService";
+import { correctMovement, depositoOf, loadDepositos, loadRecentMovements, previewWithdraw, receiveStock, ReceiveItem, StockMovement, withdrawStock, WithdrawItem } from "@/lib/depositoService";
 import { revalidateProductPages } from "@/lib/revalidateProduct";
 
 interface Product {
@@ -90,6 +90,16 @@ const toQty = (value: string) => {
   const n = parseInt(value);
   return isNaN(n) || n < 0 ? 0 : n;
 };
+
+// stock_log.created_at é timestamp sem fuso gravado em UTC (ver inventory).
+const dataHoraManaus = (valor: string) => {
+  const comFuso = /[Zz]|[+-]\d{2}:?\d{2}$/.test(valor) ? valor : `${valor}Z`;
+  return new Date(comFuso).toLocaleString("pt-BR", { timeZone: "America/Manaus", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+};
+
+const movementLabel = (m: StockMovement) =>
+  m.kind === "entry" ? (m.place === "vitrine" ? "Entrada na vitrine" : "Entrada no depósito")
+                     : (m.place === "vitrine" ? "Retirada da vitrine" : "Retirada do depósito");
 
 const noticeStyle = {
   background: "#eff6ff",
@@ -174,7 +184,7 @@ function ProductSearch({ products, excludeIds, onPick, onReload, showCreate }: {
 
 function EntradaContent() {
   const router = useRouter();
-  const [tab, setTab] = useState<"entrada" | "retirada" | "conferencia">("entrada");
+  const [tab, setTab] = useState<"entrada" | "retirada" | "conferencia" | "corrigir">("entrada");
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -184,6 +194,10 @@ function EntradaContent() {
 
   // Retirada
   const [wRows, setWRows] = useState<WithdrawRow[]>([]);
+
+  // Corrigir lançamento
+  const [movements, setMovements] = useState<StockMovement[]>([]);
+  const [loadingMovements, setLoadingMovements] = useState(false);
 
   // Conferência
   const [categoryFilter, setCategoryFilter] = useState("all");
@@ -201,6 +215,19 @@ function EntradaContent() {
   };
 
   useEffect(() => { reload(); }, []);
+
+  const reloadMovements = async () => {
+    setLoadingMovements(true);
+    try {
+      setMovements(await loadRecentMovements(30));
+    } catch (error: any) {
+      alert(`Erro ao carregar os lançamentos:\n\n${error?.message || error}`);
+    } finally {
+      setLoadingMovements(false);
+    }
+  };
+
+  useEffect(() => { if (tab === "corrigir") reloadMovements(); }, [tab]);
 
   // ─── Entrada ───────────────────────────────────────────────
   const addRow = (product: Product) => {
@@ -322,6 +349,43 @@ function EntradaContent() {
     }
   };
 
+  // ─── Corrigir lançamento ───────────────────────────────────
+  const correct = async (m: StockMovement) => {
+    const product = products.find(p => p.id === m.product_id);
+    const name = product?.name || "(produto apagado)";
+    const typed = window.prompt(
+      `${movementLabel(m)} de "${name}"\nValor atual: ${m.current}\n\nDigite a quantidade CERTA (0 = desfazer):`,
+      String(m.current));
+    if (typed === null) return;
+    const qty = Number(typed.trim());
+    if (!Number.isInteger(qty) || qty < 0) {
+      alert("Digite um número inteiro, zero ou maior.");
+      return;
+    }
+    if (qty === m.current) {
+      alert("Já está com esse valor. Nada foi alterado.");
+      return;
+    }
+    const diff = qty - m.current;
+    const stockEffect = m.kind === "entry" ? diff : -diff;
+    const effectText = stockEffect > 0
+      ? `+${stockEffect} unidade(s) voltam para ${m.place === "vitrine" ? "a vitrine" : "o depósito"}.`
+      : `${-stockEffect} unidade(s) saem do estoque (primeiro ${m.place === "vitrine" ? "da vitrine" : "do depósito"}, depois do outro).`;
+    if (!window.confirm(`Corrigir de ${m.current} para ${qty}${qty === 0 ? " (desfazer)" : ""}?\n${effectText}`)) return;
+
+    setSaving(true);
+    try {
+      await correctMovement(m.id, qty);
+      if (product) await revalidateProductPages(product.slug, product.category);
+      alert("✅ Lançamento corrigido.");
+      await Promise.all([reload(), reloadMovements()]);
+    } catch (error: any) {
+      alert(`Nada foi alterado.\n\n${error?.message || error}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   // Falta na contagem (diferença negativa) que o distribuidor levou.
   const registerAsWithdrawal = async (p: Product) => {
     const diff = diffOf(p);
@@ -376,8 +440,8 @@ function EntradaContent() {
         <ThemeToggle />
       </div>
 
-      <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
-        {(["entrada", "retirada", "conferencia"] as const).map(t => (
+      <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
+        {(["entrada", "retirada", "conferencia", "corrigir"] as const).map(t => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -391,7 +455,7 @@ function EntradaContent() {
               cursor: "pointer",
             }}
           >
-            {t === "entrada" ? "Entrada" : t === "retirada" ? "Retirada" : "Conferência"}
+            {t === "entrada" ? "Entrada" : t === "retirada" ? "Retirada" : t === "conferencia" ? "Conferência" : "Corrigir lançamento"}
           </button>
         ))}
       </div>
@@ -453,6 +517,62 @@ function EntradaContent() {
               </button>
             </div>
           </div>
+        </div>
+      ) : tab === "corrigir" ? (
+        <div style={cardStyle}>
+          <div style={noticeStyle}>
+            ℹ️ Entradas e retiradas dos últimos 30 dias. Em &ldquo;Corrigir&rdquo;, digite a quantidade certa: o sistema lança só a diferença,
+            mesmo que parte já tenha sido vendida. Corrigir para 0 = desfazer.
+          </div>
+          {loadingMovements ? (
+            <div style={{ color: "var(--text-secondary)", textAlign: "center", padding: 20 }}>Carregando lançamentos...</div>
+          ) : movements.length === 0 ? (
+            <div style={{ color: "var(--text-secondary)", textAlign: "center", padding: 20 }}>Nenhuma entrada ou retirada nos últimos 30 dias.</div>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr>
+                    <th style={cellStyle}>Data</th>
+                    <th style={cellStyle}>Produto</th>
+                    <th style={cellStyle}>Tipo</th>
+                    <th style={numCellStyle}>Lançado</th>
+                    <th style={numCellStyle}>Atual</th>
+                    <th style={cellStyle}></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {movements.map(m => (
+                    <tr key={String(m.id)}>
+                      <td style={{ ...cellStyle, whiteSpace: "nowrap" }}>
+                        {dataHoraManaus(m.created_at)}
+                        {m.performed_by_email && <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{m.performed_by_email}</div>}
+                      </td>
+                      <td style={cellStyle}>{products.find(p => p.id === m.product_id)?.name || "(produto apagado)"}</td>
+                      <td style={{ ...cellStyle, color: m.kind === "entry" ? "#059669" : "#dc2626" }}>{movementLabel(m)}</td>
+                      <td style={numCellStyle}>{m.original}</td>
+                      <td style={{ ...numCellStyle, fontWeight: 700 }}>
+                        {m.current}
+                        {m.corrections > 0 && <div style={{ fontSize: 11, color: "#7c3aed", fontWeight: 400 }}>corrigido</div>}
+                      </td>
+                      <td style={{ ...cellStyle, textAlign: "center" }}>
+                        <button
+                          onClick={() => correct(m)}
+                          disabled={saving || m.product_id === null}
+                          style={{ ...buttonStyle("#2563eb", saving || m.product_id === null), padding: "6px 12px", fontSize: 13 }}
+                        >
+                          Corrigir
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <button onClick={reloadMovements} style={{ marginTop: 8, background: "none", border: "none", color: "var(--accent-color)", cursor: "pointer", padding: 0, fontSize: 13 }}>
+            ↻ Recarregar lançamentos
+          </button>
         </div>
       ) : tab === "retirada" ? (
         <div style={{ display: "grid", gap: 16 }}>
