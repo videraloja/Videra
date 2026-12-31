@@ -9,6 +9,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { getPokemonCollectionsForAdmin } from '@/lib/collections';
 import { compressImage, formatFileSize } from '@/lib/imageCompression';
 import { revalidateProductPages } from '@/lib/revalidateProduct';
+import DepositoPanel from '@/app/components/DepositoPanel';
 
 interface Product {
   id: number;
@@ -54,7 +55,6 @@ function EditProductContent() {
     name: "",
     slug: "",
     price: "",
-    stock: "",
     supplier_code: "",
     cost_price: "",
     image_url: "",
@@ -99,7 +99,6 @@ function EditProductContent() {
             name: data.name,
             slug: data.slug || "",
             price: data.price.toString(),
-            stock: data.stock.toString(),
             supplier_code: data.supplier_code || "",
             cost_price: data.cost_price?.toString() || "",
             image_url: data.image_url || "",
@@ -356,7 +355,9 @@ function EditProductContent() {
         name: formData.name,
         slug,
         price: parseFloat(formData.price),
-        stock: parseInt(formData.stock),
+        // stock NÃO vai aqui: muda só pelas funções do banco (DepositoPanel,
+        // /admin/entrada, pedidos). Gravar o valor lido ao abrir a tela
+        // desfazia vendas pagas enquanto ela estava aberta.
         supplier_code: formData.supplier_code || null,
         cost_price: formData.cost_price ? parseFloat(formData.cost_price) : null,
         image_url: formData.image_url || null,
@@ -1095,21 +1096,12 @@ function EditProductContent() {
   </div>
 )}
 
-          {/* Estoque */}
+          {/* Estoque: vitrine e depósito (só leitura + Liberar) */}
           <div>
             <label style={labelStyle}>
-              Estoque *
+              Estoque
             </label>
-            <input
-              type="number"
-              name="stock"
-              value={formData.stock}
-              onChange={handleChange}
-              required
-              min="0"
-              style={inputStyle}
-              onWheel={(e) => e.currentTarget.blur()}
-            />
+            <DepositoPanel productId={Number(id)} slug={formData.slug} category={formData.category} />
           </div>
 
           {/* Código e Preço de Custo */}

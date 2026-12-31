@@ -14,6 +14,8 @@ function AdminDashboardContent() {
   const [todayOrders, setTodayOrders] = useState(0);
   const [pendingOrders, setPendingOrders] = useState(0);
   const [monthSales, setMonthSales] = useState(0);
+  // Esgotados na vitrine, com depósito e sem reposição automática.
+  const [stuckDepositoCount, setStuckDepositoCount] = useState(0);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -65,6 +67,21 @@ function AdminDashboardContent() {
           }
         }
 
+        const { data: stuckReserves, error: reservesError } = await supabase
+          .from('product_reserves')
+          .select('product_id')
+          .gt('qty', 0)
+          .is('refill_batch', null);
+
+        if (!reservesError && stuckReserves && stuckReserves.length > 0) {
+          const { data: soldOut, error: soldOutError } = await supabase
+            .from('products')
+            .select('id')
+            .eq('stock', 0)
+            .in('id', stuckReserves.map(r => r.product_id));
+          if (!soldOutError) setStuckDepositoCount(soldOut?.length || 0);
+        }
+
       } catch (error) {
         console.error('Erro ao carregar dados do dashboard:', error);
       } finally {
@@ -96,6 +113,13 @@ function AdminDashboardContent() {
       path: "/admin/inventory", 
       color: "bg-orange-500",
       icon: "📋"
+    },
+    {
+      title: "📥 Entrada de Mercadoria",
+      description: "Lançar mercadoria na vitrine e no depósito, e conferir a contagem",
+      path: "/admin/entrada",
+      color: "bg-teal-500",
+      icon: "📥"
     },
     {
       title: "🛍️ Gerenciar Produtos",
@@ -162,6 +186,24 @@ function AdminDashboardContent() {
           </button>
         </div>
       </div>
+
+      {stuckDepositoCount > 0 && (
+        <div
+          onClick={() => router.push('/admin/inventory?filtro=deposito-parado')}
+          style={{
+            background: '#fff7ed',
+            color: '#9a3412',
+            border: '1px solid #fdba74',
+            borderRadius: 8,
+            padding: '12px 16px',
+            marginBottom: 24,
+            cursor: 'pointer',
+            fontWeight: 600
+          }}
+        >
+          ⚠️ {stuckDepositoCount} produto(s) esgotado(s) com depósito e sem reposição automática — ver lista →
+        </div>
+      )}
 
       {/* Resto do código do dashboard permanece igual */}
       <div style={{ 

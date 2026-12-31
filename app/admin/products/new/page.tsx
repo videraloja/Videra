@@ -8,6 +8,7 @@ import ThemeToggle from "@/app/components/ThemeToggle";
 import { getPokemonCollectionsForAdmin } from '@/lib/collections';
 import { compressImage, formatFileSize } from '@/lib/imageCompression';
 import { revalidateProductPages } from '@/lib/revalidateProduct';
+import { receiveStock } from '@/lib/depositoService';
 
 // Componente principal com toda a lógica existente
 function NewProductContent() {
@@ -24,7 +25,8 @@ function NewProductContent() {
   const [formData, setFormData] = useState({
     name: "",
     price: "",
-    stock: "",
+    shelf_qty: "",
+    deposito_qty: "",
     supplier_code: "",
     cost_price: "",
     image_url: "",
@@ -204,7 +206,9 @@ function NewProductContent() {
         name: formData.name,
         slug,
         price: parseFloat(formData.price),
-        stock: parseInt(formData.stock),
+        // Nasce com 0: as quantidades iniciais entram logo abaixo por
+        // receive_stock, que grava o log (aparece em ENTRADAS no relatório).
+        stock: 0,
         supplier_code: formData.supplier_code || null,
         cost_price: formData.cost_price ? parseFloat(formData.cost_price) : null,
         image_url: formData.image_url || null,
@@ -222,11 +226,26 @@ function NewProductContent() {
         gallery_urls: galleryUrls.length > 0 ? galleryUrls : null // 🆕 GALERIA DA PÁGINA DE PRODUTO
       };
 
-      const { error } = await supabase
+      const { data: created, error } = await supabase
         .from("products")
-        .insert([productData]);
+        .insert([productData])
+        .select('id')
+        .single();
 
       if (error) throw error;
+
+      const toShelf = parseInt(formData.shelf_qty) || 0;
+      const toReserve = parseInt(formData.deposito_qty) || 0;
+      if (toShelf > 0 || toReserve > 0) {
+        try {
+          await receiveStock([{ product_id: created.id, to_shelf: toShelf, to_reserve: toReserve }]);
+        } catch (stockError: any) {
+          // O produto já existe; só o estoque inicial não entrou.
+          alert(`Produto criado, mas o estoque inicial NÃO foi lançado (está com 0).\n\n${stockError?.message || stockError}\n\nLance pela tela Entrada de mercadoria.`);
+          router.back();
+          return;
+        }
+      }
 
       // Não bloqueia nem quebra o salvamento se falhar — só loga.
       await revalidateProductPages(slug, formData.category);
@@ -637,7 +656,7 @@ function NewProductContent() {
             </div>
           )}
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 16 }}>
             <div>
               <label style={labelStyle}>
                 Preço de Venda (R$) *
@@ -657,19 +676,34 @@ function NewProductContent() {
             </div>
             <div>
               <label style={labelStyle}>
-                Estoque *
+                Vitrine inicial
               </label>
               <input
                 type="number"
-                name="stock"
-                value={formData.stock}
+                name="shelf_qty"
+                value={formData.shelf_qty}
                 onChange={handleChange}
-                required
                 min="0"
                 style={inputStyle}
                 placeholder="0"
                 onWheel={(e) => e.currentTarget.blur()}
               />
+            </div>
+            <div>
+              <label style={labelStyle}>
+                Depósito inicial
+              </label>
+              <input
+                type="number"
+                name="deposito_qty"
+                value={formData.deposito_qty}
+                onChange={handleChange}
+                min="0"
+                style={inputStyle}
+                placeholder="0"
+                onWheel={(e) => e.currentTarget.blur()}
+              />
+              <small style={{ color: 'var(--text-secondary)', fontSize: 12 }}>Guardado na loja, não aparece no site.</small>
             </div>
           </div>
 

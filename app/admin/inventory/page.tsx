@@ -7,6 +7,8 @@ import { supabase } from "@/lib/supabaseClient";
 import ThemeToggle from "../../components/ThemeToggle";
 import AuthGuard from "@/app/components/AuthGuard";
 import { getAdminProductsWithAvailableStock } from "@/lib/productService";
+import { depositoOf, loadDepositos, releaseDeposito } from "@/lib/depositoService";
+import { revalidateProductPages } from "@/lib/revalidateProduct";
 
 interface Product {
   id: number;
@@ -26,6 +28,9 @@ interface Product {
   monthly_entries?: number;
   on_sale?: boolean | null;
   sale_price?: number | null;
+  slug?: string | null;
+  deposito_qty?: number;            // product_reserves.qty — não aparece no site
+  refill_batch?: number | null;     // null = reposição automática desligada
 }
 
 interface Reservation {
@@ -47,6 +52,7 @@ interface StockLog {
   performed_by_email?: string | null;
   applied?: boolean;      // false = registrado, mas o estoque NÃO mudou
   note?: string | null;   // o porquê, quando applied = false
+  reserve_after?: number | null; // depósito depois do movimento (só linhas novas)
 }
 
 // stock_log.created_at é `timestamp without time zone` gravado em UTC. Sem o
@@ -63,13 +69,33 @@ const REASON_LABELS: Record<string, string> = {
   order_cancelled: 'Devolução (pedido cancelado)',
   order_unpaid: 'Devolução (pedido voltou a pendente)',
   decrease: 'Baixa manual',
-  increase: 'Entrada manual',
+  increase: 'Entrada na vitrine',
   inventory_adjustment: 'Ajuste por contagem física',
+  reserve_in: 'Entrada no depósito',
+  reserve_release: 'Depósito → vitrine (manual)',
+  reserve_release_auto: 'Depósito → vitrine (automático)',
+  reserve_adjust: 'Ajuste de contagem do depósito',
 };
 
-// Reposição de verdade é entrada manual. Devolução de pedido cancelado é
-// estoque que já era da loja voltando — não é compra, não conta como entrada.
-const ENTRY_REASONS = ['increase'];
+// Entrada de verdade é mercadoria chegando: na vitrine (increase) ou no
+// depósito (reserve_in). Liberar do depósito para a vitrine só muda a coisa de
+// lugar, e devolução de pedido cancelado é estoque que já era da loja — nenhum
+// dos dois conta como entrada.
+const ENTRY_REASONS = ['increase', 'reserve_in'];
+
+// Período do relatório no horário de Manaus (UTC-4, sem horário de verão).
+// Antes usava UTC: o "dia" começava às 20h do dia anterior em Manaus.
+const inicioDoDiaManaus = (data: string) => new Date(`${data}T00:00:00-04:00`);
+const inicioDoDiaSeguinteManaus = (data: string) => {
+  const d = inicioDoDiaManaus(data);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d;
+};
+const formatarDataManaus = (data: string) => data.split('-').reverse().join('/');
+
+// Esgotado na vitrine, com unidades no depósito e sem reposição automática:
+// ninguém vai repor sozinho. É o filtro do aviso no painel.
+const depositoParado = (p: Product) => p.stock === 0 && (p.deposito_qty || 0) > 0 && !p.refill_batch;
 
 // Componente principal com toda a lógica existente
 function InventoryContent() {
@@ -78,6 +104,8 @@ function InventoryContent() {
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState("");
   const [lowStockFilter, setLowStockFilter] = useState(false);
+  // Vem do aviso do painel: /admin/inventory?filtro=deposito-parado
+  const [stuckFilter, setStuckFilter] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("all");
   // 🆕 Estados para seleção de período de exportação
   const [exportStartDate, setExportStartDate] = useState(() => {
@@ -95,6 +123,10 @@ function InventoryContent() {
   const [loadingLogs, setLoadingLogs] = useState(false);
 
   useEffect(() => {
+    // Lido direto da URL (sem useSearchParams, que exigiria Suspense na página).
+    if (new URLSearchParams(window.location.search).get('filtro') === 'deposito-parado') {
+      setStuckFilter(true);
+    }
     loadProducts();
   }, []);
 
@@ -103,7 +135,10 @@ function InventoryContent() {
       setLoading(true);
       
       // 🏗️ Técnica Pro: Busca produtos e cruza com reservas ativas via RPC
-      const productsWithStock = await getAdminProductsWithAvailableStock();
+      const [productsWithStock, depositos] = await Promise.all([
+        getAdminProductsWithAvailableStock(),
+        loadDepositos(),
+      ]);
       
       // Toda consulta abaixo checa `error`. Antes, só `data` era lido e uma
       // coluna errada virava silenciosamente "0 entradas" na tela — e decisão
@@ -157,8 +192,11 @@ function InventoryContent() {
       const enrichedProducts = productsWithStock.map(p => {
         const currentPrice = p.on_sale && p.sale_price && p.sale_price > 0 ? p.sale_price : p.price;
         
+        const deposito = depositoOf(depositos, p.id);
         return {
           ...p,
+          deposito_qty: deposito.qty,
+          refill_batch: deposito.refill_batch,
           reserved_qty: resMap.get(p.id) || 0,
           monthly_sales: salesMap.get(p.id) || 0,
           monthly_entries: entriesMap.get(p.id) || 0,
@@ -184,8 +222,9 @@ function InventoryContent() {
     
     const matchesStockFilter = !lowStockFilter || product.stock <= 10;
     const matchesCategory = categoryFilter === 'all' || (product.category === categoryFilter);
+    const matchesStuck = !stuckFilter || depositoParado(product);
     
-    return matchesSearch && matchesStockFilter && matchesCategory;
+    return matchesSearch && matchesStockFilter && matchesCategory && matchesStuck;
   });
 
   // Função para carregar histórico de um produto
@@ -211,6 +250,25 @@ function InventoryContent() {
     }
   };
 
+  const handleRelease = async (product: Product) => {
+    const available = product.deposito_qty || 0;
+    const suggested = Math.min(product.refill_batch || available, available);
+    const answer = window.prompt(`Liberar quantas unidades de "${product.name}" para a vitrine?\nDepósito: ${available}`, String(suggested));
+    if (answer === null) return;
+    const qty = parseInt(answer);
+    if (!qty || qty <= 0) {
+      alert('Quantidade inválida.');
+      return;
+    }
+    try {
+      const result = await releaseDeposito(product.id, qty);
+      setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stock: result.stock, deposito_qty: result.reserve } : p));
+      await revalidateProductPages(product.slug, product.category);
+    } catch (error: any) {
+      alert(error?.message || error);
+    }
+  };
+
   // 📊 Função para exportar relatório para o Distribuidor
   const exportToDistributor = async () => {
     try {
@@ -220,19 +278,26 @@ function InventoryContent() {
         alert("Por favor, selecione as datas de início e fim.");
         return;
       }
-      // Data de início no começo do dia (00:00:00)
-      const startDate = new Date(exportStartDate).toISOString();
-      // Data de fim no final do dia (23:59:59)
-      const endDateObj = new Date(exportEndDate);
-      endDateObj.setUTCHours(23, 59, 59, 999);
-      const endDate = endDateObj.toISOString();
+      // Do início do dia inicial ao início do dia seguinte ao final (exclusivo),
+      // em horário de Manaus. stock_log.created_at é timestamp sem fuso gravado
+      // em UTC: o ISO com "Z" é comparado na mesma base.
+      const startDate = inicioDoDiaManaus(exportStartDate).toISOString();
+      const endDate = inicioDoDiaSeguinteManaus(exportEndDate).toISOString();
+
+      // Estoque é o de AGORA (não o do fim do período): lido de novo na hora
+      // de gerar, para não usar números de quando a tela abriu.
+      const positionAt = new Date();
+      const [currentProducts, depositos] = await Promise.all([
+        getAdminProductsWithAvailableStock(),
+        loadDepositos(),
+      ]);
 
       // 1. Buscar todos os movimentos do mês selecionado
       const { data: logsData, error: logsError } = await supabase
         .from("stock_log")
         .select("*")
         .gte("created_at", startDate)
-        .lte("created_at", endDate);
+        .lt("created_at", endDate);
 
       if (logsError) throw logsError;
 
@@ -244,7 +309,7 @@ function InventoryContent() {
         .eq("status", "pago")
         .not("paid_at", "is", null)
         .gte("paid_at", startDate)
-        .lte("paid_at", endDate);
+        .lt("paid_at", endDate);
 
       if (ordersError) throw ordersError;
 
@@ -264,7 +329,7 @@ function InventoryContent() {
         });
       }
 
-      // 3. Mapear entradas (Reposição) do log — só entrada manual conta.
+      // 3. Mapear entradas do log — vitrine (increase) + depósito (reserve_in).
       // Antes somava `quantity_changed` (coluna inexistente): a soma dava NaN
       // e a coluna ENTRADAS saía vazia/errada na planilha.
       const entriesMap = new Map<number, number>();
@@ -275,7 +340,7 @@ function InventoryContent() {
       });
 
       // 4. Preparar os dados consolidados (ordenados por categoria)
-      const dataRows = [...products]
+      const dataRows = [...currentProducts]
         .sort((a, b) => (a.category || '').localeCompare(b.category || '') || a.name.localeCompare(b.name))
         .map(p => {
           const soldQty = salesMap.get(p.id) || 0;
@@ -288,7 +353,8 @@ function InventoryContent() {
             'SAÍDAS': soldQty,
             'CUSTO UNITÁRIO': cost,
             'VALOR REPASSE': soldQty * cost,
-            'ESTOQUE FÍSICO': p.stock
+            // Físico = vitrine + depósito: tudo que está na loja.
+            'ESTOQUE FÍSICO': (p.stock || 0) + depositoOf(depositos, p.id).qty
           };
         });
 
@@ -387,6 +453,13 @@ function InventoryContent() {
         }
       }
 
+      // Rodapé fora da área estilizada (cabeçalho = linha 0, totais = última).
+      XLSX.utils.sheet_add_aoa(worksheet, [
+        [],
+        [`Período: ${formatarDataManaus(exportStartDate)} a ${formatarDataManaus(exportEndDate)} (horário de Manaus)`],
+        [`Posição do estoque em ${positionAt.toLocaleString('pt-BR', { timeZone: 'America/Manaus', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}`],
+      ], { origin: -1 });
+
       const workbook = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(workbook, worksheet, "Bate_Estoque_Videra");
       
@@ -408,14 +481,17 @@ function InventoryContent() {
   // Estatísticas
   const totalProducts = filteredProducts.length;
   const totalStock = filteredProducts.reduce((sum, p) => sum + p.stock, 0);
+  const totalDeposito = filteredProducts.reduce((sum, p) => sum + (p.deposito_qty || 0), 0);
+  // Custo e venda potencial contam o físico inteiro (vitrine + depósito).
+  const physical = (p: Product) => p.stock + (p.deposito_qty || 0);
   const totalValue = filteredProducts.reduce((sum, p) => {
     const currentPrice = p.on_sale && p.sale_price && p.sale_price > 0 ? p.sale_price : p.price;
     return sum + (p.stock * currentPrice);
   }, 0);
-  const totalInventoryValue = filteredProducts.reduce((sum, p) => sum + (p.stock * (p.cost_price || 0)), 0);
+  const totalInventoryValue = filteredProducts.reduce((sum, p) => sum + (physical(p) * (p.cost_price || 0)), 0);
   const totalPotentialSales = filteredProducts.reduce((sum, p) => {
     const currentPrice = p.on_sale && p.sale_price && p.sale_price > 0 ? p.sale_price : p.price;
-    return sum + (p.stock * currentPrice);
+    return sum + (physical(p) * currentPrice);
   }, 0);
   const lowStockCount = filteredProducts.filter(p => p.stock <= 10).length;
   const totalMonthlySales = filteredProducts.reduce((sum, p) => sum + (p.monthly_sales || 0), 0);
@@ -567,7 +643,8 @@ function InventoryContent() {
           border: "1px solid #bbf7d0"
         }}>
           <div style={{ fontSize: 14, color: "#166534" }}>Unidades em Estoque</div>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#166534" }}>{totalStock}</div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#166534" }}>{totalStock + totalDeposito}</div>
+          <div style={{ fontSize: 10, color: "#166534", marginTop: 4 }}>Vitrine: {totalStock} · Depósito: {totalDeposito}</div>
         </div>
         <div style={{ 
           background: "#fef3c7", 
@@ -694,6 +771,22 @@ function InventoryContent() {
           />
           <span>Mostrar apenas estoque baixo (≤ 10 unidades)</span>
         </label>
+
+        <label style={{ 
+          display: "flex", 
+          alignItems: "center", 
+          gap: 8, 
+          cursor: "pointer",
+          color: "var(--text-primary)"
+        }}>
+          <input
+            type="checkbox"
+            checked={stuckFilter}
+            onChange={(e) => setStuckFilter(e.target.checked)}
+            style={{ width: 16, height: 16 }}
+          />
+          <span>Esgotados com depósito e sem reposição automática</span>
+        </label>
       </div>
 
       {/* Tabela de Estoque */}
@@ -710,7 +803,7 @@ function InventoryContent() {
             textAlign: "center", 
             color: "var(--text-secondary)" 
           }}>
-            {searchTerm || lowStockFilter ? "Nenhum produto encontrado" : "Nenhum produto em estoque"}
+            {searchTerm || lowStockFilter || stuckFilter ? "Nenhum produto encontrado" : "Nenhum produto em estoque"}
           </div>
         ) : (
           <div style={{ display: "grid", gap: 1, background: "var(--bg-secondary)" }}>
@@ -827,8 +920,12 @@ function InventoryContent() {
 
                   {/* Detalhamento de Estoque (Breakdown) */}
                   <div style={{ flex: 0.8, textAlign: "right" }}>
-                    <div style={{ fontSize: 11, color: "var(--text-secondary)" }} title="Total físico na prateleira">
-                      Físico: <strong>{product.stock}</strong>
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)" }} title="O que o site vende">
+                      Vitrine: <strong>{product.stock}</strong>
+                    </div>
+                    <div style={{ fontSize: 11, color: "#7c3aed" }} title="Guardado na loja, não aparece no site">
+                      Depósito: <strong>{product.deposito_qty || 0}</strong>
+                      {product.refill_batch ? ` · auto ${product.refill_batch}` : ''}
                     </div>
                     <div style={{ fontSize: 11, color: "#ea580c" }} title="Itens em carrinhos ou pedidos pendentes">
                       Reservado: <strong>{product.reserved_qty}</strong>
@@ -850,6 +947,25 @@ function InventoryContent() {
 
                   {/* Ação Rápida */}
                   <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      onClick={() => handleRelease(product)}
+                      disabled={!product.deposito_qty}
+                      style={{
+                        background: "#059669",
+                        color: "white",
+                        padding: "8px 12px",
+                        border: "none",
+                        borderRadius: 6,
+                        cursor: product.deposito_qty ? "pointer" : "not-allowed",
+                        opacity: product.deposito_qty ? 1 : 0.4,
+                        fontSize: 14,
+                        fontWeight: 600,
+                        whiteSpace: "nowrap"
+                      }}
+                      title="Passar unidades do depósito para a vitrine"
+                    >
+                      Liberar
+                    </button>
                     <button
                       onClick={() => loadProductLogs(product)}
                       style={{
@@ -969,11 +1085,14 @@ function InventoryContent() {
                       </div>
                     </div>
                     <div style={{ textAlign: 'right' }}>
-                      <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Saldo Final</div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Vitrine depois</div>
                       <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)' }}>
                         {/* Linhas anteriores à correção não têm saldo gravado — e não dá pra reconstruir. */}
                         {log.stock_after === null || log.stock_after === undefined ? '—' : `${log.stock_after} UN`}
                       </div>
+                      {log.reserve_after !== null && log.reserve_after !== undefined && (
+                        <div style={{ fontSize: 11, color: '#7c3aed' }}>Depósito: {log.reserve_after} UN</div>
+                      )}
                     </div>
                   </div>
                 ))}
