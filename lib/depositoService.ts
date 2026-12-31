@@ -46,6 +46,8 @@ export function depositoErrorMessage(error: { message?: string } | null | undefi
   if (msg.includes('NOT_AUTHENTICATED')) return 'Sua sessão expirou. Entre de novo no admin.';
   const insuf = msg.match(/INSUFFICIENT_RESERVE:\d+:(\d+):(\d+)/);
   if (insuf) return `O depósito só tem ${insuf[2]} unidade(s); não dá para liberar ${insuf[1]}. Nada foi alterado.`;
+  const semEstoque = msg.match(/INSUFFICIENT_STOCK:\d+:(\d+):(\d+)/);
+  if (semEstoque) return `Um dos produtos só tem ${semEstoque[2]} unidade(s) somando vitrine e depósito; não dá para retirar ${semEstoque[1]}. Nada foi alterado.`;
   if (msg.includes('PRODUCT_NOT_FOUND')) return 'Produto não encontrado (pode ter sido apagado).';
   if (msg.includes('INVALID_QUANTITY') || msg.includes('INVALID_ITEMS')) return 'Quantidade inválida.';
   if (msg.includes('INVALID_BATCH')) return 'O lote precisa ser maior que zero (ou vazio para desligar).';
@@ -57,6 +59,25 @@ export function depositoErrorMessage(error: { message?: string } | null | undefi
 export async function receiveStock(items: ReceiveItem[]): Promise<void> {
   const { error } = await supabase.rpc('receive_stock', { p_items: items });
   if (error) throw new Error(depositoErrorMessage(error));
+}
+
+export interface WithdrawItem {
+  product_id: number;
+  qty: number;
+}
+
+// Retirada do distribuidor: tira primeiro do depósito, depois da vitrine.
+// Tudo ou nada; se algum produto não tiver o total, nada muda.
+export async function withdrawStock(items: WithdrawItem[]): Promise<void> {
+  const { error } = await supabase.rpc('withdraw_stock', { p_items: items });
+  if (error) throw new Error(depositoErrorMessage(error));
+}
+
+// Mesma regra do withdraw_stock, para mostrar na tela antes de salvar.
+export function previewWithdraw(stock: number, deposito: number, qty: number) {
+  const fromDeposito = Math.min(deposito, qty);
+  const fromShelf = qty - fromDeposito;
+  return { stock: stock - fromShelf, deposito: deposito - fromDeposito, ok: fromShelf <= stock };
 }
 
 // Depósito → vitrine.

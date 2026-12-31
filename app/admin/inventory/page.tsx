@@ -51,7 +51,7 @@ interface StockLog {
   order_id?: string | null;
   performed_by_email?: string | null;
   applied?: boolean;      // false = registrado, mas o estoque NÃO mudou
-  note?: string | null;   // o porquê, quando applied = false
+  note?: string | null;   // o porquê, quando applied = false; na retirada, de onde saiu
   reserve_after?: number | null; // depósito depois do movimento (só linhas novas)
 }
 
@@ -75,6 +75,7 @@ const REASON_LABELS: Record<string, string> = {
   reserve_release: 'Depósito → vitrine (manual)',
   reserve_release_auto: 'Depósito → vitrine (automático)',
   reserve_adjust: 'Ajuste de contagem do depósito',
+  distributor_withdrawal: 'Retirada do distribuidor',
 };
 
 // Entrada de verdade é mercadoria chegando: na vitrine (increase) ou no
@@ -82,6 +83,10 @@ const REASON_LABELS: Record<string, string> = {
 // lugar, e devolução de pedido cancelado é estoque que já era da loja — nenhum
 // dos dois conta como entrada.
 const ENTRY_REASONS = ['increase', 'reserve_in'];
+
+// Produto que o distribuidor levou de volta (withdraw_stock). Não é venda nem
+// entrada: vai na coluna RETIRADAS e fica fora do VALOR REPASSE.
+const WITHDRAWAL_REASON = 'distributor_withdrawal';
 
 // Período do relatório no horário de Manaus (UTC-4, sem horário de verão).
 // Antes usava UTC: o "dia" começava às 20h do dia anterior em Manaus.
@@ -333,9 +338,14 @@ function InventoryContent() {
       // Antes somava `quantity_changed` (coluna inexistente): a soma dava NaN
       // e a coluna ENTRADAS saía vazia/errada na planilha.
       const entriesMap = new Map<number, number>();
+      const withdrawalsMap = new Map<number, number>();
       (logsData as StockLog[] | null)?.forEach(log => {
         if (log.change > 0 && ENTRY_REASONS.includes(log.reason) && log.applied !== false) {
           entriesMap.set(log.product_id, (entriesMap.get(log.product_id) || 0) + log.change);
+        }
+        // Retirada grava change negativo (uma linha do depósito, outra da vitrine).
+        if (log.reason === WITHDRAWAL_REASON && log.applied !== false) {
+          withdrawalsMap.set(log.product_id, (withdrawalsMap.get(log.product_id) || 0) - log.change);
         }
       });
 
@@ -351,6 +361,8 @@ function InventoryContent() {
             'CÓD. DISTR.': p.supplier_code || 'N/A',
             'ENTRADAS': entriesMap.get(p.id) || 0,
             'SAÍDAS': soldQty,
+            // Fora do repasse: o distribuidor levou de volta, não foi vendido.
+            'RETIRADAS': withdrawalsMap.get(p.id) || 0,
             'CUSTO UNITÁRIO': cost,
             'VALOR REPASSE': soldQty * cost,
             // Físico = vitrine + depósito: tudo que está na loja.
@@ -384,6 +396,7 @@ function InventoryContent() {
           { wch: 20 }, // CÓDIGO DISTRIBUIDOR
           { wch: 15 }, // ENTRADAS
           { wch: 15 }, // SAÍDAS
+          { wch: 15 }, // RETIRADAS
           { wch: 18 }, // CUSTO UNITÁRIO
           { wch: 18 }, // VALOR REPASSE
           { wch: 15 }, // ESTOQUE FÍSICO
@@ -439,8 +452,8 @@ function InventoryContent() {
             if (C >= 3 && R > 0 && R < range.e.r) {
               worksheet[cell_ref].s.alignment.horizontal = "right";
               
-              // Formatar colunas de valor (E e F) como moeda
-              if (C === 5 || C === 6) {
+              // Formatar colunas de valor (CUSTO UNITÁRIO e VALOR REPASSE) como moeda
+              if (C === 6 || C === 7) {
                 worksheet[cell_ref].z = '"R$ "#,##0.00';
               }
             }
@@ -1076,7 +1089,7 @@ function InventoryContent() {
                           {log.applied === false ? 'NÃO APLICADA — ' : ''}{REASON_LABELS[log.reason] || log.reason}
                         </div>
                         {log.note && (
-                          <div style={{ fontSize: 12, color: '#dc2626', marginTop: 2 }}>{log.note}</div>
+                          <div style={{ fontSize: 12, color: log.applied === false ? '#dc2626' : 'var(--text-secondary)', marginTop: 2 }}>{log.note}</div>
                         )}
                         <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                           {dataHoraManaus(log.created_at)}

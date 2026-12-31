@@ -1,14 +1,16 @@
 "use client";
 
-// Entrada de mercadoria e Conferência de contagem. Toda quantidade entra por
-// receive_stock (uma chamada, tudo ou nada, com log): vitrine como `increase`,
-// depósito como `reserve_in` — as duas contam como ENTRADA no relatório.
+// Entrada de mercadoria, Retirada do distribuidor e Conferência de contagem.
+// Toda quantidade passa por uma função do banco (uma chamada, tudo ou nada, com
+// log): entrada por receive_stock (`increase` / `reserve_in`, contam como
+// ENTRADA no relatório); retirada por withdraw_stock (`distributor_withdrawal`,
+// coluna RETIRADAS, fora do repasse — não é venda nem entrada).
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import AuthGuard from "@/app/components/AuthGuard";
 import ThemeToggle from "@/app/components/ThemeToggle";
 import { getAdminProductsWithAvailableStock } from "@/lib/productService";
-import { depositoOf, loadDepositos, receiveStock, ReceiveItem } from "@/lib/depositoService";
+import { depositoOf, loadDepositos, previewWithdraw, receiveStock, ReceiveItem, withdrawStock, WithdrawItem } from "@/lib/depositoService";
 import { revalidateProductPages } from "@/lib/revalidateProduct";
 
 interface Product {
@@ -27,6 +29,11 @@ interface EntryRow {
   product: Product;
   shelf: string;
   deposito: string;
+}
+
+interface WithdrawRow {
+  product: Product;
+  qty: string;
 }
 
 const cardStyle = {
@@ -84,16 +91,99 @@ const toQty = (value: string) => {
   return isNaN(n) || n < 0 ? 0 : n;
 };
 
+const noticeStyle = {
+  background: "#eff6ff",
+  color: "#1e40af",
+  border: "1px solid #93c5fd",
+  borderRadius: 6,
+  padding: "8px 12px",
+  fontSize: 14,
+  marginBottom: 12,
+};
+
+// "Vai ficar: vitrine X · depósito Y · total Z", embaixo de cada linha.
+function WillBe({ stock, deposito, error }: { stock: number; deposito: number; error?: string }) {
+  if (error) return <div style={{ fontSize: 13, color: "#dc2626", fontWeight: 600, marginTop: 2 }}>{error}</div>;
+  return (
+    <div style={{ fontSize: 13, color: "#059669", fontWeight: 600, marginTop: 2 }}>
+      Vai ficar: vitrine {stock} · depósito {deposito} · total {stock + deposito}
+    </div>
+  );
+}
+
+// Busca por nome, código do distribuidor ou código de barras (até 10 resultados).
+function ProductSearch({ products, excludeIds, onPick, onReload, showCreate }: {
+  products: Product[];
+  excludeIds: number[];
+  onPick: (p: Product) => void;
+  onReload: () => void;
+  showCreate: boolean;
+}) {
+  const [search, setSearch] = useState("");
+  const term = search.trim().toLowerCase();
+  const results = term.length < 2 ? [] : products
+    .filter(p => !excludeIds.includes(p.id))
+    .filter(p =>
+      p.name.toLowerCase().includes(term) ||
+      (p.supplier_code || "").toLowerCase().includes(term) ||
+      (p.gtin || "").toLowerCase().includes(term))
+    .slice(0, 10);
+
+  return (
+    <div style={cardStyle}>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <input
+          type="text"
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="🔍 Buscar por nome, código do distribuidor ou código de barras"
+          style={{ ...fieldStyle, flex: 1, minWidth: 260 }}
+        />
+        {showCreate && (
+          <button onClick={() => window.open("/admin/products/new", "_blank")} style={buttonStyle("#7c3aed")}>
+            ➕ Cadastrar produto novo
+          </button>
+        )}
+      </div>
+      {term.length >= 2 && (
+        <div style={{ marginTop: 8, display: "grid", gap: 4 }}>
+          {results.length === 0 ? (
+            <div style={{ color: "var(--text-secondary)", fontSize: 14, padding: 8 }}>
+              {showCreate ? "Nenhum produto encontrado. Se ele ainda não existe, cadastre e depois clique em Recarregar." : "Nenhum produto encontrado."}
+            </div>
+          ) : results.map(p => (
+            <button
+              key={p.id}
+              onClick={() => { onPick(p); setSearch(""); }}
+              style={{ textAlign: "left", padding: "8px 12px", borderRadius: 6, border: "1px solid var(--border-color)", background: "var(--bg-secondary)", color: "var(--text-primary)", cursor: "pointer" }}
+            >
+              <strong>{p.name}</strong>
+              <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+                {p.supplier_code ? ` · cód. ${p.supplier_code}` : ""}{p.gtin ? ` · EAN ${p.gtin}` : ""} · Vitrine {p.stock} · Depósito {p.deposito_qty}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      <button onClick={onReload} style={{ marginTop: 8, background: "none", border: "none", color: "var(--accent-color)", cursor: "pointer", padding: 0, fontSize: 13 }}>
+        ↻ Recarregar produtos
+      </button>
+    </div>
+  );
+}
+
 function EntradaContent() {
   const router = useRouter();
-  const [tab, setTab] = useState<"entrada" | "conferencia">("entrada");
+  const [tab, setTab] = useState<"entrada" | "retirada" | "conferencia">("entrada");
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
   // Entrada
-  const [search, setSearch] = useState("");
   const [rows, setRows] = useState<EntryRow[]>([]);
+
+  // Retirada
+  const [wRows, setWRows] = useState<WithdrawRow[]>([]);
 
   // Conferência
   const [categoryFilter, setCategoryFilter] = useState("all");
@@ -113,18 +203,8 @@ function EntradaContent() {
   useEffect(() => { reload(); }, []);
 
   // ─── Entrada ───────────────────────────────────────────────
-  const term = search.trim().toLowerCase();
-  const searchResults = term.length < 2 ? [] : products
-    .filter(p => !rows.some(r => r.product.id === p.id))
-    .filter(p =>
-      p.name.toLowerCase().includes(term) ||
-      (p.supplier_code || "").toLowerCase().includes(term) ||
-      (p.gtin || "").toLowerCase().includes(term))
-    .slice(0, 10);
-
   const addRow = (product: Product) => {
     setRows(prev => [...prev, { product, shelf: "", deposito: "" }]);
-    setSearch("");
   };
 
   const updateRow = (id: number, field: "shelf" | "deposito", value: string) => {
@@ -156,6 +236,41 @@ function EntradaContent() {
       await reload();
     } catch (error: any) {
       alert(`Nada foi lançado.\n\n${error?.message || error}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // ─── Retirada ──────────────────────────────────────────────
+  const withdrawItems: WithdrawItem[] = wRows
+    .map(r => ({ product_id: r.product.id, qty: toQty(r.qty) }))
+    .filter(i => i.qty > 0);
+  const withdrawInvalid = wRows.some(r => !previewWithdraw(r.product.stock, r.product.deposito_qty, toQty(r.qty)).ok);
+
+  const saveWithdraw = async () => {
+    if (withdrawItems.length === 0) {
+      alert("Informe ao menos uma quantidade.");
+      return;
+    }
+    if (withdrawInvalid) {
+      alert("Algum produto não tem unidades suficientes. Corrija as linhas em vermelho.");
+      return;
+    }
+    const total = withdrawItems.reduce((s, i) => s + i.qty, 0);
+    if (!window.confirm(`Registrar retirada do distribuidor: ${total} unidade(s) de ${withdrawItems.length} produto(s)?\nSai primeiro do depósito, depois da vitrine.`)) return;
+
+    setSaving(true);
+    try {
+      await withdrawStock(withdrawItems);
+      // Se a vitrine mudou, atualiza as páginas desses produtos no site.
+      await Promise.all(wRows
+        .filter(r => toQty(r.qty) > r.product.deposito_qty)
+        .map(r => revalidateProductPages(r.product.slug, r.product.category)));
+      alert(`✅ Retirada registrada: ${total} unidade(s).`);
+      setWRows([]);
+      await reload();
+    } catch (error: any) {
+      alert(`Nada foi registrado.\n\n${error?.message || error}`);
     } finally {
       setSaving(false);
     }
@@ -207,6 +322,41 @@ function EntradaContent() {
     }
   };
 
+  // Falta na contagem (diferença negativa) que o distribuidor levou.
+  const registerAsWithdrawal = async (p: Product) => {
+    const diff = diffOf(p);
+    if (diff === null || diff >= 0) return;
+    const qty = -diff;
+    if (!window.confirm(`Registrar ${qty} unidade(s) de "${p.name}" como retirada do distribuidor?\nSai primeiro do depósito, depois da vitrine.`)) return;
+
+    setSaving(true);
+    try {
+      // Mesma proteção do "Aplicar diferenças": se o estoque mudou desde que a
+      // lista abriu, a diferença na tela está velha.
+      const fresh = await loadProducts();
+      const now = fresh.find(f => f.id === p.id);
+      if (!now || now.stock !== p.stock || now.deposito_qty !== p.deposito_qty) {
+        setProducts(fresh);
+        alert(`O estoque de "${p.name}" mudou desde que a lista abriu.\nOs números foram atualizados; confira a diferença e tente de novo.`);
+        return;
+      }
+
+      await withdrawStock([{ product_id: p.id, qty }]);
+      if (qty > p.deposito_qty) await revalidateProductPages(p.slug, p.category);
+      alert(`✅ ${qty} unidade(s) registradas como retirada.`);
+      setCounts(prev => {
+        const next = { ...prev };
+        delete next[p.id];
+        return next;
+      });
+      await reload();
+    } catch (error: any) {
+      alert(`Nada foi registrado.\n\n${error?.message || error}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div style={{ padding: 24, maxWidth: 1100, margin: "0 auto", background: "var(--bg-primary)", color: "var(--text-primary)", minHeight: "100vh" }}>
       <button
@@ -227,7 +377,7 @@ function EntradaContent() {
       </div>
 
       <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
-        {(["entrada", "conferencia"] as const).map(t => (
+        {(["entrada", "retirada", "conferencia"] as const).map(t => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -241,7 +391,7 @@ function EntradaContent() {
               cursor: "pointer",
             }}
           >
-            {t === "entrada" ? "Entrada" : "Conferência"}
+            {t === "entrada" ? "Entrada" : t === "retirada" ? "Retirada" : "Conferência"}
           </button>
         ))}
       </div>
@@ -253,45 +403,10 @@ function EntradaContent() {
         </div>
       ) : tab === "entrada" ? (
         <div style={{ display: "grid", gap: 16 }}>
-          <div style={cardStyle}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <input
-                type="text"
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-                placeholder="🔍 Buscar por nome, código do distribuidor ou código de barras"
-                style={{ ...fieldStyle, flex: 1, minWidth: 260 }}
-              />
-              <button onClick={() => window.open("/admin/products/new", "_blank")} style={buttonStyle("#7c3aed")}>
-                ➕ Cadastrar produto novo
-              </button>
-            </div>
-            {term.length >= 2 && (
-              <div style={{ marginTop: 8, display: "grid", gap: 4 }}>
-                {searchResults.length === 0 ? (
-                  <div style={{ color: "var(--text-secondary)", fontSize: 14, padding: 8 }}>
-                    Nenhum produto encontrado. Se ele ainda não existe, cadastre e depois clique em Recarregar.
-                  </div>
-                ) : searchResults.map(p => (
-                  <button
-                    key={p.id}
-                    onClick={() => addRow(p)}
-                    style={{ textAlign: "left", padding: "8px 12px", borderRadius: 6, border: "1px solid var(--border-color)", background: "var(--bg-secondary)", color: "var(--text-primary)", cursor: "pointer" }}
-                  >
-                    <strong>{p.name}</strong>
-                    <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-                      {p.supplier_code ? ` · cód. ${p.supplier_code}` : ""}{p.gtin ? ` · EAN ${p.gtin}` : ""} · Vitrine {p.stock} · Depósito {p.deposito_qty}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-            <button onClick={reload} style={{ marginTop: 8, background: "none", border: "none", color: "var(--accent-color)", cursor: "pointer", padding: 0, fontSize: 13 }}>
-              ↻ Recarregar produtos
-            </button>
-          </div>
+          <ProductSearch products={products} excludeIds={rows.map(r => r.product.id)} onPick={addRow} onReload={reload} showCreate />
 
           <div style={cardStyle}>
+            <div style={noticeStyle}>ℹ️ As quantidades são somadas ao que já existe.</div>
             {rows.length === 0 ? (
               <div style={{ color: "var(--text-secondary)", textAlign: "center", padding: 20 }}>
                 Busque um produto acima para adicionar à entrada.
@@ -315,6 +430,7 @@ function EntradaContent() {
                           <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                             Hoje: vitrine {r.product.stock} · depósito {r.product.deposito_qty}
                           </div>
+                          <WillBe stock={r.product.stock + toQty(r.shelf)} deposito={r.product.deposito_qty + toQty(r.deposito)} />
                         </td>
                         <td style={numCellStyle}>
                           <input type="number" min="0" value={r.shelf} onChange={e => updateRow(r.product.id, "shelf", e.target.value)} style={numberFieldStyle} onWheel={e => e.currentTarget.blur()} />
@@ -338,6 +454,84 @@ function EntradaContent() {
             </div>
           </div>
         </div>
+      ) : tab === "retirada" ? (
+        <div style={{ display: "grid", gap: 16 }}>
+          <ProductSearch
+            products={products}
+            excludeIds={wRows.map(r => r.product.id)}
+            onPick={p => setWRows(prev => [...prev, { product: p, qty: "" }])}
+            onReload={reload}
+            showCreate={false}
+          />
+
+          <div style={cardStyle}>
+            <div style={noticeStyle}>
+              ℹ️ As quantidades são descontadas do que já existe: sai primeiro do depósito, depois da vitrine.
+              Retirada não conta como venda nem como entrada; na planilha do distribuidor ela aparece em RETIRADAS.
+            </div>
+            {wRows.length === 0 ? (
+              <div style={{ color: "var(--text-secondary)", textAlign: "center", padding: 20 }}>
+                Busque um produto acima para adicionar à retirada.
+              </div>
+            ) : (
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <thead>
+                    <tr>
+                      <th style={cellStyle}>Produto</th>
+                      <th style={numCellStyle}>Qtd. retirada</th>
+                      <th style={cellStyle}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {wRows.map(r => {
+                      const qty = toQty(r.qty);
+                      const after = previewWithdraw(r.product.stock, r.product.deposito_qty, qty);
+                      const total = r.product.stock + r.product.deposito_qty;
+                      return (
+                        <tr key={r.product.id}>
+                          <td style={cellStyle}>
+                            {r.product.name}
+                            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                              Hoje: vitrine {r.product.stock} · depósito {r.product.deposito_qty}
+                            </div>
+                            <WillBe
+                              stock={after.stock}
+                              deposito={after.deposito}
+                              error={after.ok ? undefined : `Só tem ${total} unidade(s) somando vitrine e depósito.`}
+                            />
+                          </td>
+                          <td style={numCellStyle}>
+                            <input
+                              type="number"
+                              min="0"
+                              value={r.qty}
+                              onChange={e => setWRows(prev => prev.map(x => x.product.id === r.product.id ? { ...x, qty: e.target.value } : x))}
+                              style={numberFieldStyle}
+                              onWheel={e => e.currentTarget.blur()}
+                            />
+                          </td>
+                          <td style={{ ...cellStyle, textAlign: "center" }}>
+                            <button onClick={() => setWRows(prev => prev.filter(x => x.product.id !== r.product.id))} style={{ background: "none", border: "none", color: "#dc2626", cursor: "pointer", fontSize: 18 }} title="Remover">✕</button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 16 }}>
+              <button
+                onClick={saveWithdraw}
+                disabled={saving || withdrawItems.length === 0 || withdrawInvalid}
+                style={buttonStyle("#dc2626", saving || withdrawItems.length === 0 || withdrawInvalid)}
+              >
+                {saving ? "Salvando..." : "Registrar retirada"}
+              </button>
+            </div>
+          </div>
+        </div>
       ) : (
         <div style={{ display: "grid", gap: 16 }}>
           <div style={{ background: "#fff7ed", color: "#9a3412", border: "1px solid #fdba74", borderRadius: 8, padding: "12px 16px", fontWeight: 600 }}>
@@ -351,7 +545,7 @@ function EntradaContent() {
             </select>
             <div style={{ fontSize: 14, color: "var(--text-secondary)" }}>
               {positives.length} a lançar no depósito
-              {negatives.length > 0 && <span style={{ color: "#dc2626" }}> · {negatives.length} com falta (não aplicadas)</span>}
+              {negatives.length > 0 && <span style={{ color: "#dc2626" }}> · {negatives.length} com falta (não aplicadas; use &ldquo;Registrar como retirada&rdquo; na linha)</span>}
             </div>
             <button onClick={applyDifferences} disabled={saving || positives.length === 0} style={buttonStyle("#059669", saving || positives.length === 0)}>
               {saving ? "Aplicando..." : "Aplicar diferenças"}
@@ -391,6 +585,17 @@ function EntradaContent() {
                       </td>
                       <td style={{ ...numCellStyle, fontWeight: 700, color: diff === null || diff === 0 ? "var(--text-secondary)" : diff > 0 ? "#059669" : "#dc2626" }}>
                         {diff === null ? "—" : diff > 0 ? `+${diff}` : diff}
+                        {diff !== null && diff < 0 && (
+                          <div>
+                            <button
+                              onClick={() => registerAsWithdrawal(p)}
+                              disabled={saving}
+                              style={{ ...buttonStyle("#dc2626", saving), padding: "4px 8px", fontSize: 12, marginTop: 4 }}
+                            >
+                              Registrar como retirada
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
